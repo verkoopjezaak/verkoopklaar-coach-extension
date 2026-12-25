@@ -57,6 +57,29 @@ De coach-panel toont dan weer de `getDisplayMedia`-dialoog (scherm-delen).
 2. Ga naar `chrome://extensions/`
 3. Klik het **vernieuwen**-icoon naast Verkoopklaar Coach
 4. Herlaad de meeting-pagina
+5. Bij een nieuwe permission in `manifest.json` (zoals `scripting` in 1.0.24):
+   Chrome zet de extensie na het vernieuwen soms uit met een melding
+   "nieuwe machtigingen". Klik dan **Inschakelen** en accepteer.
+
+### Meeting-context na SPA-navigatie (1.0.24)
+
+Sinds 1.0.24 hoef je de meeting-pagina niet meer te herladen als je vanuit
+de app (dashboard, lead-dossier) naar een gesprek navigeert. De service
+worker injecteert het content-script zelf bij een routewissel naar een
+meeting-URL, en de popup vraagt de context actief op als die nog ontbreekt.
+Blijft "Wacht op meeting-context..." toch staan: herlaad de pagina en check
+of de extensie is ingeschakeld.
+
+### Vanzelf starten en stoppen (1.0.29)
+
+De transcriptie start zodra de adviseur in de videocall zit, zonder klik op het
+icoon. Chrome weigert `tabCapture` zonder klik; dan leest `meet-audio.js` de
+stemmen van de andere deelnemers uit het gespreksframe (`8x8.vc`) en stuurt ze
+naar `offscreen.js`. Ophangen, wegklikken of de tab sluiten stopt de sessie.
+Een gesprekspagina stopt alleen haar eigen sessie, en er wordt nooit een andere
+tab opgenomen dan die van het gesprek. Werkt ook op `/gesprek/:meetingId`.
+Met de hand gestopt blijft gestopt. De nieuwe site-toegang (`8x8.vc`) kan Chrome
+na de update één keer laten bevestigen.
 
 ---
 

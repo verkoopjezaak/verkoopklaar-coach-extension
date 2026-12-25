@@ -25,6 +25,8 @@ let tabStream = null;
 // tracks op enabled=false (stream blijft open, dus geen re-permission).
 let micMuted = false;
 let ws = null;
+let framePort = null;
+let frameStart = null;
 
 // Diagnostische counters + interval. Module-scope zodat de periodieke broadcast
 // (1.0.9) dezelfde waarden ziet als de worklet-message handlers.
@@ -369,27 +371,31 @@ async function startAudio({ streamId, coachToken, meetingId, supabaseUrl, nonce 
   // zowel audio als video constraints opgeeft, anders komt er geen data
   // binnen. De video-track stoppen we direct omdat we hem niet nodig hebben.
   // Zie: https://developer.chrome.com/docs/extensions/reference/api/tabCapture
-  tabStream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      mandatory: {
-        chromeMediaSource: 'tab',
-        chromeMediaSourceId: streamId,
+  // Zonder streamId (1.0.29) levert meet-audio.js de gespreksaudio via een poort.
+  tabStream = null;
+  if (streamId) {
+    tabStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        mandatory: {
+          chromeMediaSource: 'tab',
+          chromeMediaSourceId: streamId,
+        },
       },
-    },
-    video: {
-      mandatory: {
-        chromeMediaSource: 'tab',
-        chromeMediaSourceId: streamId,
+      video: {
+        mandatory: {
+          chromeMediaSource: 'tab',
+          chromeMediaSourceId: streamId,
+        },
       },
-    },
-  });
-  // Video-track NIET stoppen: Chrome's tabCapture silence-t de audio-flow als
-  // we direct .stop() aanroepen op de video-track. Disable + detach volstaat
-  // om geen CPU te verspillen aan video-rendering zonder de audio stroom te
-  // onderbreken (bevestigd via 1.0.9 diagnostic: met .stop() slechts 1.5
-  // frames/sec i.p.v. de verwachte 10).
-  tabStream.getVideoTracks().forEach((t) => { t.enabled = false; });
-  console.log('[coach-ext/offscreen] tabStream audio tracks:', tabStream.getAudioTracks().length);
+    });
+    // Video-track NIET stoppen: Chrome's tabCapture silence-t de audio-flow als
+    // we direct .stop() aanroepen op de video-track. Disable + detach volstaat
+    // om geen CPU te verspillen aan video-rendering zonder de audio stroom te
+    // onderbreken (bevestigd via 1.0.9 diagnostic: met .stop() slechts 1.5
+    // frames/sec i.p.v. de verwachte 10).
+    tabStream.getVideoTracks().forEach((t) => { t.enabled = false; });
+    console.log('[coach-ext/offscreen] tabStream audio tracks:', tabStream.getAudioTracks().length);
+  }
 
   // 2. Microfoon-audio ophalen. In offscreen document vereist dit dat de
   // microfoon-permissie al eerder is goedgekeurd voor de extensie (via popup
@@ -427,7 +433,7 @@ async function startAudio({ streamId, coachToken, meetingId, supabaseUrl, nonce 
   // worden geconnect, anders mute Chrome de tab-audio voor de gebruiker EN
   // stopt de capture-flow. Dit zorgt dat Maarten de klant hoort én dat de
   // audio-stream actief blijft.
-  const tabAudioTracks = tabStream.getAudioTracks();
+  const tabAudioTracks = tabStream?.getAudioTracks() ?? [];
   if (tabAudioTracks.length > 0) {
     tabWorkletNode = new AudioWorkletNode(audioContext, 'coach-pcm-worklet-labeled', {
       processorOptions: { sourceLabel: 0x02 },
@@ -447,7 +453,7 @@ async function startAudio({ streamId, coachToken, meetingId, supabaseUrl, nonce 
     tabSource.connect(tabWorkletNode);
     tabSource.connect(audioContext.destination); // houd afspelen actief
     attachTrackEndedHandler(tabAudioTracks[0], 'tab');
-  } else {
+  } else if (streamId) {
     console.warn('[coach-ext/offscreen] tabStream heeft GEEN audio tracks');
   }
 
@@ -481,7 +487,7 @@ async function startAudio({ streamId, coachToken, meetingId, supabaseUrl, nonce 
       // Plan B (1.0.25): losse context voor de mic; 'suspended' hier wijst op
       // Chrome die de mic-graaf zelf pauzeert (de watchdog probeert resume()).
       micAudioContextState: micAudioContext?.state ?? 'none',
-      tabAudioTracks: tabStream?.getAudioTracks().length ?? 0,
+      tabAudioTracks: tabStream?.getAudioTracks().length ?? (framePort ? 1 : 0),
       micAudioTracks: micStream?.getAudioTracks().length ?? 0,
       micMuted,
       // 1.0.26: bewijs dat de mic zonder AEC/NS/AGC draait.
@@ -514,6 +520,30 @@ function buildMultiplexFrame(source, pcm16Buffer) {
   frame.set(new Uint8Array(pcm16Buffer), 1);
   return frame.buffer;
 }
+
+// Gespreksaudio uit het videogesprek zelf (1.0.29), als base64-PCM16 per 100 ms.
+chrome.runtime.onConnect.addListener((port) => {
+  if (!port.name.startsWith('coach-frame-audio:')) return;
+  // Een laat antwoord van een vorige start mag nooit in dit gesprek belanden.
+  const tab = port.sender?.tab;
+  if (!frameStart || port.name !== `coach-frame-audio:${frameStart.frameId}`
+      || tab?.id !== frameStart.tabId || tab?.url?.split(/[?#]/)[0].replace(/\/$/, '') !== frameStart.sleutel) {
+    port.disconnect();
+    return;
+  }
+  framePort = port;
+  port.onDisconnect.addListener(() => { if (framePort === port) framePort = null; });
+  port.onMessage.addListener((msg) => {
+    if (framePort !== port || typeof msg?.pcm !== 'string') return;
+    trackLevel('tab', msg.rms);
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    const raw = atob(msg.pcm);
+    const pcm = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) pcm[i] = raw.charCodeAt(i);
+    ws.send(buildMultiplexFrame(0x02, pcm.buffer));
+    tabFrameCount++;
+  });
+});
 
 // Relay een event naar de service worker -> content-script -> webapp.
 function broadcast(payload) {
@@ -704,6 +734,10 @@ async function stopAudio() {
   micStartupDone = false;
   micPendingReacquire = false;
 
+  frameStart = null;
+  try { framePort?.disconnect(); } catch { /* ignore */ }
+  framePort = null;
+
   // Stop streams
   micStream?.getTracks().forEach((t) => t.stop());
   tabStream?.getTracks().forEach((t) => t.stop());
@@ -729,6 +763,7 @@ async function stopAudio() {
 // Luister op berichten van de service worker
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'START_AUDIO') {
+    frameStart = message.frameId ? { frameId: message.frameId, tabId: message.tabId, sleutel: message.sleutel } : null;
     const { streamId, coachToken, meetingId, supabaseUrl, nonce } = message;
     startAudio({ streamId, coachToken, meetingId, supabaseUrl, nonce })
       .then(() => sendResponse({ ok: true }))

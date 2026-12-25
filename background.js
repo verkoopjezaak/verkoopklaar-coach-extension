@@ -84,10 +84,31 @@ function setToolbarIcon(variant, tabId) {
 }
 
 // URL-patroon dat ook in manifest.content_scripts.matches staat.
-const MEETING_URL_RE = /^https:\/\/(preview|app)\.verkoopjezaak\.nl\/client\/[^/]+\/(meetings\/(?!new(?:[/?#]|$))[^/?#]+|lead-meeting\/[^/]+\/advisor-join)/;
+const MEETING_URL_RE = /^https:\/\/(preview|app)\.verkoopjezaak\.nl\/(client\/[^/]+\/(meetings\/(?!new(?:[/?#]|$))[^/?#]+|lead-meeting\/[^/]+\/advisor-join)|gesprek\/[^/?#]+)/;
 
 function urlIsMeetingPage(url) {
   return typeof url === 'string' && MEETING_URL_RE.test(url);
+}
+
+// /join verlaten beëindigt de sessie, wisselen van tabblad (?tab=...) niet.
+function gesprekSleutel(url) {
+  return urlIsMeetingPage(url) ? url.split(/[?#]/)[0].replace(/\/$/, '') : null;
+}
+
+// Bij lead-meeting staat het contactmoment in de URL, niet het meeting-id.
+function pastBijGesprek(sleutel, meetingId) {
+  if (!sleutel || !meetingId) return false;
+  const id = sleutel.match(/\/(?:meetings|gesprek)\/([^/]+)(?:\/join)?$/)?.[1];
+  return id ? id === meetingId : sleutel.endsWith('/advisor-join');
+}
+
+// Starten en stoppen gaan strikt na elkaar. Zo kan een gesprek dat tijdens het
+// starten wordt gesloten geen half gestarte sessie achterlaten.
+let keten = Promise.resolve();
+function naElkaar(fn) {
+  const klaar = keten.then(fn);
+  keten = klaar.catch(() => { /* de aanroeper handelt de fout af */ });
+  return klaar;
 }
 
 // Zet het juiste icoon per tab op basis van URL en sessie-status.
@@ -133,11 +154,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url) {
     if (urlIsMeetingPage(changeInfo.url)) {
       void ensureContentScript(tabId, changeInfo.url);
-    } else {
-      // Weg van de meetingpagina: oude context weggooien, anders toont de
-      // popup straks een verouderde meeting als "ontvangen".
-      void deleteTabContext(tabId);
     }
+    verlaatGesprek(tabId, gesprekSleutel(changeInfo.url));
   }
 });
 chrome.tabs.onActivated.addListener(({ tabId }) => {
@@ -175,19 +193,35 @@ async function ensureOffscreenDocument() {
   });
 }
 
-async function closeOffscreenDocument() {
-  const existingContexts = await chrome.runtime.getContexts({
-    contextTypes: ['OFFSCREEN_DOCUMENT'],
+// Ruim context op wanneer een tab sluit.
+chrome.tabs.onRemoved.addListener((tabId) => verlaatGesprek(tabId, null));
+
+// Ook opruimen als de pagina zelf geen einde meer kon melden. Lees de
+// wachtende start binnen dezelfde rij als starten, stoppen en hervatten.
+function verlaatGesprek(tabId, nieuweSleutel) {
+  if (startBezig?.tabId === tabId && startBezig.sleutel !== nieuweSleutel) startBezig.annuleer();
+  void naElkaar(async () => {
+    const ctx = await getTabContext(tabId);
+    if (ctx && ctx.sleutel !== nieuweSleutel) await deleteTabContext(tabId);
+    const pending = await getPendingStart(tabId);
+    if (pending && pending.sleutel !== nieuweSleutel) await setPendingStart(tabId, null);
+    const s = await getSessionState();
+    if (s.tabId === tabId && s.sleutel !== nieuweSleutel) await handleStopSession(true);
   });
-  if (existingContexts.length === 0) return;
-  await chrome.offscreen.closeDocument();
 }
 
-// Ruim context op wanneer een tab sluit.
-chrome.tabs.onRemoved.addListener((tabId) => {
-  void deleteTabContext(tabId);
-  void setPendingStart(tabId, null);
-});
+// ---- Gespreksaudio uit het videogesprek zelf (1.0.29) ----------------------
+// Zonder icoon-klik weigert Chrome tabCapture. meet-audio.js levert dan de
+// stemmen van de andere deelnemers aan offscreen.js. Alleen het 8x8-frame van
+// deze tab antwoordt.
+async function startFrameAudio(tabId, frameId) {
+  try {
+    const reply = await metTijdslimiet(chrome.tabs.sendMessage(tabId, { type: 'FRAME_AUDIO_START', frameId }), 5_000);
+    return reply?.ok === true;
+  } catch {
+    return false;
+  }
+}
 
 // ---- Message-router --------------------------------------------------------
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -218,11 +252,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'SET_CONTEXT') {
     (async () => {
       const tabId = sender.tab?.id;
-      if (tabId != null) {
+      const sleutel = gesprekSleutel(sender.tab?.url);
+      if (tabId != null && pastBijGesprek(sleutel, message.meetingId)) {
         // Oude foutstand (bv. reconnect_failed) mag een nieuwe meeting niet blokkeren.
         const cur = await getSessionState();
         if (cur.state === 'error') await setSessionState({ ...DEFAULT_SESSION_STATE });
         await setTabContext(tabId, {
+          tabId, sleutel,
           coachToken: message.coachToken,
           meetingId: message.meetingId,
           supabaseUrl: message.supabaseUrl,
@@ -261,7 +297,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const tabId = message.tabId ?? sender.tab?.id;
       const ctx = await getTabContext(tabId);
-      sendResponse({ context: ctx });
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      sendResponse({ context: ctx?.sleutel && ctx.sleutel === gesprekSleutel(tab?.url) ? ctx : null });
     })();
     return true;
   }
@@ -294,6 +331,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Offscreen vraagt bij reconnect om de meest recente kortlevende coach-token.
       const s = await getSessionState();
       const ctx = await getTabContext(s.tabId);
+      if (!ctx || ctx.sleutel !== s.sleutel || ctx.meetingId !== s.meetingId) {
+        sendResponse({});
+        return;
+      }
       sendResponse({
         coachToken: ctx?.coachToken ?? null,
         meetingId: ctx?.meetingId ?? s.meetingId,
@@ -308,11 +349,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       // Relay coach-stream events van offscreen naar de meeting-tab.
       const s = await getSessionState();
-      if (s.tabId != null) {
+      if (s.state === 'active' && s.tabId != null) {
         chrome.tabs.sendMessage(s.tabId, {
-          type: 'COACH_EXT_WS_EVENT',
+          type: 'COACH_EXT_WS_EVENT', meetingId: s.meetingId,
           payload: message.payload,
         }).catch(() => { /* content-script kan weg zijn */ });
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message.type === 'FRAME_READY') {
+    (async () => {
+      const s = await getSessionState();
+      if (s.state === 'active' && s.frameId && s.tabId === sender.tab?.id && s.sleutel === gesprekSleutel(sender.tab.url)) {
+        await startFrameAudio(s.tabId, s.frameId);
       }
       sendResponse({ ok: true });
     })();
@@ -328,37 +380,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'START_SESSION') {
     const { coachToken, meetingId, supabaseUrl, nonce } = message;
-    handleStartSession({ coachToken, meetingId, supabaseUrl, nonce })
+    // Leg de afzender vast vóór het wachten. De popup geeft de tab en
+    // pagina mee die bij het publiceren van de token zijn opgeslagen.
+    const tabId = sender.tab?.id ?? message.initiatorTabId;
+    const sleutel = sender.tab ? gesprekSleutel(sender.tab.url) : message.sleutel;
+    naElkaar(() => handleStartSession({ coachToken, meetingId, supabaseUrl, nonce, tabId, sleutel }))
       .then(() => sendResponse({ ok: true }))
-      .catch(async (err) => {
-        console.error('[coach-ext] START_SESSION fout:', err);
-        await setSessionState({ state: 'error', meetingId, tabId: null, message: err.message });
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-          const t = tabs[0];
-          if (t) void refreshTabIcon(t.id, t.url);
-        });
-        sendResponse({ ok: false, error: err.message });
-      });
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
-  if (message.type === 'STOP_SESSION') {
-    handleStopSession()
+  if (message.type === 'STOP_SESSION' || message.type === 'CONFERENCE_END' || message.type === 'RESET_SESSION') {
+    const tabId = sender.tab?.id;
+    const eigen = (s) => tabId == null || (s.tabId === tabId && (!message.meetingId || message.meetingId === s.meetingId));
+    if (startBezig && eigen(startBezig)) startBezig.annuleer();
+    naElkaar(async () => {
+      // Bij een mislukte start is er soms alleen nog een wachtende poging.
+      const pending = await getPendingStart(tabId);
+      if (pending && eigen(pending)) await setPendingStart(tabId, null);
+      const s = await getSessionState();
+      if (eigen(s)) await handleStopSession(message.type === 'CONFERENCE_END');
+    })
       .then(() => sendResponse({ ok: true }))
-      .catch((err) => {
-        console.error('[coach-ext] STOP_SESSION fout:', err);
-        sendResponse({ ok: false, error: err.message });
-      });
-    return true;
-  }
-
-  if (message.type === 'CONFERENCE_END') {
-    handleConferenceEnd()
-      .then(() => sendResponse({ ok: true }))
-      .catch((err) => {
-        console.error('[coach-ext] CONFERENCE_END fout:', err);
-        sendResponse({ ok: false, error: err.message });
-      });
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
@@ -366,165 +410,105 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // activeTab voor de huidige tab). Was er een eerdere Start-poging vanaf de
   // webpagina die daarop wachtte, hervat die nu vanzelf.
   if (message.type === 'RESUME_PENDING_START') {
-    (async () => {
-      const tabId = message.tabId;
+    const tabId = message.tabId;
+    naElkaar(async () => {
       const pending = await getPendingStart(tabId);
-      if (!pending) { sendResponse({ ok: true, resumed: false }); return; }
-      try {
-        await handleStartSession({ ...pending, tabIdHint: tabId });
-        await setPendingStart(tabId, null);
-        // Buiten de normale ACK-flow van content-script.js om (deze hervatting
-        // liep niet via COACH_EXT_REQUEST_TOKEN): meld de pagina rechtstreeks
-        // dat de sessie alsnog gestart is.
-        chrome.tabs.sendMessage(tabId, { type: 'COACH_EXT_RESUMED' }).catch(() => { /* content-script kan weg zijn */ });
-        sendResponse({ ok: true, resumed: true });
-      } catch (err) {
-        console.error('[coach-ext] RESUME_PENDING_START fout:', err);
-        sendResponse({ ok: false, resumed: true, error: err.message });
-      }
-    })();
-    return true;
-  }
-
-  if (message.type === 'RESET_SESSION') {
-    handleResetSession()
-      .then(() => sendResponse({ ok: true }))
-      .catch((err) => {
-        console.error('[coach-ext] RESET_SESSION fout:', err);
-        sendResponse({ ok: false, error: err.message });
-      });
+      if (!pending) return false;
+      await setPendingStart(tabId, null);
+      try { await controleerTab(tabId, pending.sleutel); } catch { return false; }
+      await handleStartSession({ ...pending, tabId });
+      chrome.tabs.sendMessage(tabId, { type: 'COACH_EXT_RESUMED' }).catch(() => { /* pagina weg */ });
+      return true;
+    })
+      .then((resumed) => sendResponse({ ok: true, resumed }))
+      .catch((err) => sendResponse({ ok: false, resumed: true, error: err.message }));
     return true;
   }
 
   return false;
 });
 
-async function handleStartSession({ coachToken, meetingId, supabaseUrl, nonce, tabIdHint }) {
-  await setSessionState({ state: 'idle', meetingId, tabId: null, message: null });
+// Hangt de audiostart (bijvoorbeeld op een microfoonvraag), dan mag dat latere
+// starts en stops niet blijven ophouden.
+let startBezig = null;
+function metTijdslimiet(belofte, ms) {
+  let t;
+  const op = new Promise((_, nee) => { t = setTimeout(() => nee(new Error('Audio starten duurde te lang')), ms); });
+  return Promise.race([belofte, op]).finally(() => clearTimeout(t));
+}
 
-  // Teardown van eventuele oude offscreen-context zodat een nieuwe tabCapture
-  // op dezelfde tab niet faalt met "Cannot capture a tab with an active stream".
-  stopKeepAlive();
+async function controleerTab(tabId, sleutel) {
+  const tab = await metTijdslimiet(chrome.tabs.get(tabId), 5_000).catch(() => null);
+  if (!sleutel || gesprekSleutel(tab?.url) !== sleutel) throw new Error('Het gesprek is niet meer geopend');
+}
+
+async function handleStartSession(start) {
+  const { tabId, sleutel, meetingId, coachToken, supabaseUrl, nonce } = start;
+  if (tabId == null || !pastBijGesprek(sleutel, meetingId)) throw new Error('Geen passende gesprekstab');
+  await controleerTab(tabId, sleutel);
+
+  // Een stop mag ook een hangende microfoonvraag of een stil frame afbreken.
+  let annuleer;
+  const gestopt = new Promise((klaar) => { annuleer = klaar; });
+  const afgebroken = () => { throw new Error('Start afgebroken'); };
+  startBezig = { tabId, sleutel, meetingId, annuleer };
+  const wacht = (belofte) => metTijdslimiet(Promise.race([belofte, gestopt.then(afgebroken)]), 20_000);
   try {
-    await chrome.runtime.sendMessage({ type: 'STOP_AUDIO' });
-  } catch { /* offscreen bestond niet, prima */ }
-  await closeOffscreenDocument().catch(() => { /* ignore */ });
-
-  let activeTab = null;
-  if (tabIdHint != null) {
-    try { activeTab = await chrome.tabs.get(tabIdHint); } catch { activeTab = null; }
-  }
-  if (!activeTab) {
-    [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  }
-  if (!activeTab?.id) {
-    throw new Error('Geen actieve tab gevonden');
-  }
-
-  let streamId;
-  try {
-    streamId = await chrome.tabCapture.getMediaStreamId({
-      targetTabId: activeTab.id,
-    });
-  } catch (err) {
-    const msg = err?.message || String(err);
-    if (ACTIVE_TAB_REQUIRED_RE.test(msg)) {
-      await setPendingStart(activeTab.id, { coachToken, meetingId, supabaseUrl, nonce });
-      throw new Error(
-        'ACTIVE_TAB_REQUIRED: Klik eenmalig op het Verkoopklaar Coach-icoon in de werkbalk. '
-        + 'De coach start dan automatisch, deze knop hoeft daarna niet nogmaals.',
-      );
+    await handleStopSession();
+    await wacht(setPendingStart(tabId, null));
+    await wacht(controleerTab(tabId, sleutel));
+    let streamId = null;
+    try {
+      streamId = await wacht(chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }));
+      if (!streamId) throw new Error('tabCapture gaf geen stream-ID');
+    } catch (err) {
+      if (!ACTIVE_TAB_REQUIRED_RE.test(err.message)) throw err;
     }
+
+    await wacht(ensureOffscreenDocument());
+    await wacht(controleerTab(tabId, sleutel));
+    const frameId = streamId ? null : crypto.randomUUID();
+    const antwoord = await wacht(chrome.runtime.sendMessage({
+      type: 'START_AUDIO', streamId, frameId, tabId, sleutel, coachToken, meetingId, supabaseUrl, nonce,
+    }));
+    if (!antwoord?.ok) throw new Error(antwoord?.error || 'Audio starten mislukt');
+
+    if (frameId) await wacht(controleerTab(tabId, sleutel));
+    if (frameId && !(await wacht(startFrameAudio(tabId, frameId)))) {
+      await wacht(controleerTab(tabId, sleutel));
+      await wacht(setPendingStart(tabId, start));
+      throw new Error('ACTIVE_TAB_REQUIRED: Klik op het Verkoopklaar Coach-icoon in de werkbalk.');
+    }
+
+    await wacht(controleerTab(tabId, sleutel));
+    await wacht(setSessionState({ state: 'active', meetingId, tabId, sleutel, message: null, frameId }));
+    setToolbarIcon('active', tabId);
+    startKeepAlive();
+  } catch (err) {
+    await sluitAudio(false);
+    await setSessionState({ state: 'error', meetingId, tabId, sleutel, message: err.message });
     throw err;
-  }
-  if (!streamId) {
-    throw new Error('tabCapture.getMediaStreamId leverde geen stream-ID op');
-  }
-  await setPendingStart(activeTab.id, null);
-
-  await ensureOffscreenDocument();
-
-  const audioResponse = await chrome.runtime.sendMessage({
-    type: 'START_AUDIO',
-    streamId,
-    coachToken,
-    meetingId,
-    supabaseUrl,
-    nonce,
-  });
-
-  if (!audioResponse?.ok) {
-    await closeOffscreenDocument().catch(() => { /* ignore */ });
-    throw new Error(audioResponse?.error || 'Offscreen audio-capture faalde');
-  }
-
-  await setSessionState({ state: 'active', meetingId, tabId: activeTab.id, message: null });
-  setToolbarIcon('active', activeTab.id);
-  startKeepAlive();
-}
-
-async function handleStopSession() {
-  stopKeepAlive();
-
-  try {
-    await chrome.runtime.sendMessage({ type: 'STOP_AUDIO' });
-  } catch {
-    // Offscreen document al gesloten of nooit gestart — geen probleem.
-  }
-
-  await closeOffscreenDocument();
-  const cur = await getSessionState();
-  const endedTabId = cur.tabId;
-  await setSessionState({ ...DEFAULT_SESSION_STATE });
-  await setPendingStart(endedTabId, null);
-  if (endedTabId) {
-    chrome.tabs.get(endedTabId, (tab) => {
-      if (!chrome.runtime.lastError && tab) void refreshTabIcon(tab.id, tab.url);
-    });
+  } finally {
+    startBezig = null;
   }
 }
 
-async function handleConferenceEnd() {
-  // Videoconferentie beëindigd: laat offscreen eerst het videoConferenceLeft-
-  // signaal over de coach-WS sturen (server sluit dan streams + sessie), en ruim
-  // daarna dezelfde staat op als bij een gewone stop. CONFERENCE_END_AUDIO stopt
-  // de audio zelf, dus geen aparte STOP_AUDIO nodig.
+async function sluitAudio(einde) {
   stopKeepAlive();
   try {
-    await chrome.runtime.sendMessage({ type: 'CONFERENCE_END_AUDIO' });
-  } catch {
-    // Offscreen document al gesloten of nooit gestart — geen probleem.
-  }
-  await closeOffscreenDocument().catch(() => { /* ignore */ });
-  const cur = await getSessionState();
-  const endedTabId = cur.tabId;
-  await setSessionState({ ...DEFAULT_SESSION_STATE });
-  // Ook een eventuele bewaarde (nog niet hervatte) activeTab-poging voor deze
-  // tab opruimen: het gesprek is voorbij, een latere popup-open mag 'm niet
-  // meer alsnog starten met een inmiddels verlopen coachToken.
-  await setPendingStart(endedTabId, null);
-  if (endedTabId) {
-    chrome.tabs.get(endedTabId, (tab) => {
-      if (!chrome.runtime.lastError && tab) void refreshTabIcon(tab.id, tab.url);
-    });
-  }
+    await metTijdslimiet(chrome.runtime.sendMessage({ type: einde ? 'CONFERENCE_END_AUDIO' : 'STOP_AUDIO' }), 1500);
+  } catch { /* geen antwoord: sluit het document alsnog */ }
+  // Ook als START_AUDIO of STOP_AUDIO niet antwoordt, sluit de microfoon.
+  await metTijdslimiet(chrome.offscreen.closeDocument(), 1500).catch(() => { /* al dicht */ });
 }
 
-async function handleResetSession() {
-  // Zelfde cleanup als stop, maar werkt ongeacht huidige sessionState.
-  stopKeepAlive();
-  try { await chrome.runtime.sendMessage({ type: 'STOP_AUDIO' }); } catch { /* offscreen ontbreekt */ }
-  await closeOffscreenDocument().catch(() => { /* ignore */ });
-  const cur = await getSessionState();
-  const endedTabId = cur.tabId;
+async function handleStopSession(einde = false) {
+  await sluitAudio(einde);
+  const { tabId } = await getSessionState();
   await setSessionState({ ...DEFAULT_SESSION_STATE });
-  await setPendingStart(endedTabId, null);
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    const t = tabs[0];
-    if (t) void refreshTabIcon(t.id, t.url);
-  });
-  if (endedTabId) {
-    chrome.tabs.get(endedTabId, (tab) => {
+  await setPendingStart(tabId, null);
+  if (tabId != null) {
+    chrome.tabs.get(tabId, (tab) => {
       if (!chrome.runtime.lastError && tab) void refreshTabIcon(tab.id, tab.url);
     });
   }

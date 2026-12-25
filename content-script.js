@@ -38,7 +38,7 @@ function postToPage(type, payload = {}, nonce = activeNonce) {
 // Stap 1: kondig aanwezigheid aan. De initiële berichten zijn alleen backwards
 // compatible detecties; de veilige flow start pas na een PING met nonce.
 function announceReady(nonce = activeNonce) {
-  postToPage('COACH_EXT_READY', {}, nonce);
+  postToPage('COACH_EXT_READY', { autoStart: true }, nonce);
 }
 globalThis.__vkCoachAnnounceReady = () => announceReady(null);
 announceReady();
@@ -72,7 +72,7 @@ window.addEventListener('message', (ev) => {
   }
 
   if (data.type === 'COACH_EXT_STOP') {
-    handleStopRequest();
+    handleStopRequest(data.meetingId);
     return;
   }
 
@@ -100,7 +100,7 @@ window.addEventListener('message', (ev) => {
   }
 
   if (data.type === 'COACH_EXT_CONFERENCE_END') {
-    chrome.runtime.sendMessage({ type: 'CONFERENCE_END' }).catch(() => { /* ignore */ });
+    chrome.runtime.sendMessage({ type: 'CONFERENCE_END', meetingId: data.meetingId }).catch(() => { /* ignore */ });
     return;
   }
 
@@ -124,13 +124,14 @@ function handleStartRequest(data) {
 
   if (!coachToken || !meetingId) {
     postToPage('COACH_EXT_ERROR', {
+      meetingId,
       message: 'coachToken of meetingId ontbreekt in COACH_EXT_REQUEST_TOKEN',
     });
     return;
   }
 
   // Bevestig ontvangst aan de web-app.
-  postToPage('COACH_EXT_ACK');
+  postToPage('COACH_EXT_ACK', { meetingId });
 
   // Stuur START_SESSION naar service worker.
   chrome.runtime.sendMessage(
@@ -138,6 +139,7 @@ function handleStartRequest(data) {
     (response) => {
       if (chrome.runtime.lastError) {
         postToPage('COACH_EXT_ERROR', {
+          meetingId,
           message: chrome.runtime.lastError.message,
         });
         return;
@@ -145,10 +147,11 @@ function handleStartRequest(data) {
 
       if (response?.ok) {
         // Stap 4: Sessie succesvol gestart.
-        postToPage('COACH_EXT_SESSION_STARTED');
+        postToPage('COACH_EXT_SESSION_STARTED', { meetingId });
       } else {
         // Stap 5: Fout van service worker.
         postToPage('COACH_EXT_ERROR', {
+          meetingId,
           message: response?.error || 'Onbekende fout bij starten van sessie',
         });
       }
@@ -159,7 +162,7 @@ function handleStartRequest(data) {
 // Luister op relays van de service worker en forward naar de webapp.
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'COACH_EXT_WS_EVENT' && message.payload) {
-    postToPage('COACH_EXT_WS_EVENT', { payload: message.payload });
+    postToPage('COACH_EXT_WS_EVENT', { meetingId: message.meetingId, payload: message.payload });
     return;
   }
   // Een eerdere Start-poging (COACH_EXT_REQUEST_TOKEN) liep vast op de
@@ -187,8 +190,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 // Stop-verzoek verwerken.
-function handleStopRequest() {
-  chrome.runtime.sendMessage({ type: 'STOP_SESSION' }, () => {
+function handleStopRequest(meetingId) {
+  chrome.runtime.sendMessage({ type: 'STOP_SESSION', meetingId }, () => {
     if (chrome.runtime.lastError) {
       console.warn('[coach-ext/content] STOP_SESSION fout:', chrome.runtime.lastError.message);
     }

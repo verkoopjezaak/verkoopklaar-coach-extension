@@ -18,12 +18,12 @@ const resetBtn = document.getElementById('reset-btn');
 const resetNote = document.getElementById('reset-note');
 const versionEl = document.getElementById('version');
 
-const MEETING_URL_RE = /^https:\/\/(preview|app)\.verkoopjezaak\.nl\/client\/[^/]+\/(meetings\/(?!new(?:[/?#]|$))[^/?#]+|lead-meeting\/[^/]+\/advisor-join)/;
+const MEETING_URL_RE = /^https:\/\/(preview|app)\.verkoopjezaak\.nl\/(client\/[^/]+\/(meetings\/(?!new(?:[/?#]|$))[^/?#]+|lead-meeting\/[^/]+\/advisor-join)|gesprek\/[^/?#]+)/;
 
 let currentTab = null;
 let currentContext = null;
 
-function setCheck(el, state, ok, pending, error) {
+function setCheck(el, state) {
   el.classList.remove('ok', 'pending', 'missing', 'error');
   if (state === 'ok') { el.classList.add('ok'); el.textContent = '✓'; }
   else if (state === 'pending') { el.classList.add('pending'); el.textContent = '…'; }
@@ -174,7 +174,8 @@ startBtn.addEventListener('click', () => {
       meetingId: currentContext.meetingId,
       supabaseUrl: currentContext.supabaseUrl,
       nonce: currentContext.nonce,
-      initiatorTabId: currentTab.id,
+      initiatorTabId: currentContext.tabId,
+      sleutel: currentContext.sleutel,
     },
     (response) => {
       startBtn.disabled = false;
